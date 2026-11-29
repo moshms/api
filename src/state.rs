@@ -11,6 +11,8 @@ use crate::transcoder::TranscoderClient;
 use mc_runtime::StorageRegistry;
 
 pub type ArtworkCache = Arc<Mutex<HashMap<(Uuid, u32), (String, Vec<u8>)>>>;
+/// Tracks whose LRCLIB lookup recently found nothing better than what we have.
+pub type LyricsMissCache = Arc<Mutex<HashMap<Uuid, std::time::Instant>>>;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -31,4 +33,5 @@ pub struct AppState {
     pub max_upload_bytes: u64,
     pub upload_locks: Arc<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
     pub artwork_cache: ArtworkCache,
+    pub lyrics_misses: LyricsMissCache,
 }

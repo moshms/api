@@ -188,6 +188,7 @@ async fn main() -> anyhow::Result<()> {
         max_upload_bytes: config.max_upload_bytes,
         upload_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         artwork_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        lyrics_misses: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     };
 
     if config.scan_on_start {
