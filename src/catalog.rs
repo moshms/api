@@ -1161,7 +1161,9 @@ mod tests {
 
     #[test]
     fn detects_synced_lyrics() {
-        assert!(is_synced_lyrics("[ar: Someone]\n[00:12.34] Hello\n[00:15.00] World"));
+        assert!(is_synced_lyrics(
+            "[ar: Someone]\n[00:12.34] Hello\n[00:15.00] World"
+        ));
         assert!(is_synced_lyrics("[1:02.5]line"));
         assert!(!is_synced_lyrics("[Chorus]\nHello world"));
         assert!(!is_synced_lyrics("Plain text only"));
