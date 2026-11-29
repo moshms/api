@@ -83,6 +83,9 @@ pub struct ArtworkQuery {
 #[derive(Debug, serde::Serialize)]
 pub struct LyricsResponse {
     pub source: &'static str,
+    /// `lyrics` is LRC with line timestamps.
+    pub synced: bool,
+    pub instrumental: bool,
     pub lyrics: Option<String>,
 }
 
@@ -413,44 +416,180 @@ pub async fn track_lyrics(
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "track not found"))?;
 
-    if let Some(lyrics) = track
+    let stored = track
         .lyrics
         .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .map(str::to_owned)
-    {
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(lyrics) = stored.as_ref().filter(|lyrics| is_synced_lyrics(lyrics)) {
         return Ok(Json(LyricsResponse {
             source: "embedded",
-            lyrics: Some(lyrics),
+            synced: true,
+            instrumental: false,
+            lyrics: Some(lyrics.clone()),
         }));
     }
 
-    if let Some(lyrics) = fetch_lrclib(&track).await {
-        let _ = tracks::set_lyrics(&state.pool, track.id, &lyrics).await;
-        return Ok(Json(LyricsResponse {
-            source: "lrclib",
-            lyrics: Some(lyrics),
-        }));
+    // Plain or missing lyrics: ask LRCLIB for a synced version, unless it
+    // recently had nothing better for this track.
+    if !lyrics_recently_missed(&state, track.id) {
+        match fetch_lrclib(&track).await {
+            Some(found) if found.synced || (stored.is_none() && found.lyrics.is_some()) => {
+                let lyrics = found.lyrics.unwrap_or_default();
+                let _ = tracks::set_lyrics(&state.pool, track.id, &lyrics).await;
+                return Ok(Json(LyricsResponse {
+                    source: "lrclib",
+                    synced: found.synced,
+                    instrumental: false,
+                    lyrics: Some(lyrics),
+                }));
+            }
+            Some(found) if found.instrumental && stored.is_none() => {
+                remember_lyrics_miss(&state, track.id);
+                return Ok(Json(LyricsResponse {
+                    source: "lrclib",
+                    synced: false,
+                    instrumental: true,
+                    lyrics: None,
+                }));
+            }
+            _ => remember_lyrics_miss(&state, track.id),
+        }
     }
 
-    Ok(Json(LyricsResponse {
-        source: "none",
-        lyrics: None,
+    Ok(Json(match stored {
+        Some(lyrics) => LyricsResponse {
+            source: "embedded",
+            synced: false,
+            instrumental: false,
+            lyrics: Some(lyrics),
+        },
+        None => LyricsResponse {
+            source: "none",
+            synced: false,
+            instrumental: false,
+            lyrics: None,
+        },
     }))
 }
 
-#[derive(serde::Deserialize)]
-struct LrcLibResult {
-    #[serde(rename = "plainLyrics")]
-    plain_lyrics: Option<String>,
+const LYRICS_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+const LYRICS_MISS_LIMIT: usize = 10_000;
+
+fn lyrics_recently_missed(state: &AppState, track_id: Uuid) -> bool {
+    state
+        .lyrics_misses
+        .lock()
+        .ok()
+        .and_then(|misses| misses.get(&track_id).copied())
+        .is_some_and(|at| at.elapsed() < LYRICS_MISS_TTL)
 }
 
-async fn fetch_lrclib(track: &catalog::TrackDetail) -> Option<String> {
+fn remember_lyrics_miss(state: &AppState, track_id: Uuid) {
+    if let Ok(mut misses) = state.lyrics_misses.lock() {
+        if misses.len() >= LYRICS_MISS_LIMIT {
+            misses.retain(|_, at| at.elapsed() < LYRICS_MISS_TTL);
+            if misses.len() >= LYRICS_MISS_LIMIT {
+                misses.clear();
+            }
+        }
+        misses.insert(track_id, std::time::Instant::now());
+    }
+}
+
+/// True when the text contains LRC line timestamps such as `[01:23.45]`.
+fn is_synced_lyrics(text: &str) -> bool {
+    text.lines().any(|line| {
+        let Some(rest) = line.trim_start().strip_prefix('[') else {
+            return false;
+        };
+        let Some((minutes, rest)) = rest.split_once(':') else {
+            return false;
+        };
+        let seconds: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        !minutes.is_empty() && minutes.chars().all(|c| c.is_ascii_digit()) && seconds.len() == 2
+    })
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct LrcLibResult {
+    #[serde(default)]
+    duration: Option<f64>,
+    #[serde(default)]
+    instrumental: bool,
+    #[serde(rename = "plainLyrics", default)]
+    plain_lyrics: Option<String>,
+    #[serde(rename = "syncedLyrics", default)]
+    synced_lyrics: Option<String>,
+}
+
+#[derive(Debug)]
+struct FoundLyrics {
+    lyrics: Option<String>,
+    synced: bool,
+    instrumental: bool,
+}
+
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// Picks the best LRCLIB record: synced lyrics only from a record whose
+/// duration matches the track (otherwise the timings drift), plain lyrics
+/// from any record.
+fn pick_lrclib(mut results: Vec<LrcLibResult>, duration: Option<f64>) -> Option<FoundLyrics> {
+    let distance = |result: &LrcLibResult| match (duration, result.duration) {
+        (Some(expected), Some(actual)) => (expected - actual).abs(),
+        _ => 0.0,
+    };
+    results.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+    let close = |result: &&LrcLibResult| distance(result) <= 3.0;
+
+    if let Some(lyrics) = results
+        .iter()
+        .filter(close)
+        .filter_map(|result| non_empty(result.synced_lyrics.as_deref()))
+        .find(|lyrics| is_synced_lyrics(lyrics))
+    {
+        return Some(FoundLyrics {
+            lyrics: Some(lyrics),
+            synced: true,
+            instrumental: false,
+        });
+    }
+    if let Some(lyrics) = results
+        .iter()
+        .find_map(|result| non_empty(result.plain_lyrics.as_deref()))
+    {
+        return Some(FoundLyrics {
+            lyrics: Some(lyrics),
+            synced: false,
+            instrumental: false,
+        });
+    }
+    results
+        .iter()
+        .filter(close)
+        .any(|result| result.instrumental)
+        .then_some(FoundLyrics {
+            lyrics: None,
+            synced: false,
+            instrumental: true,
+        })
+}
+
+async fn fetch_lrclib(track: &catalog::TrackDetail) -> Option<FoundLyrics> {
     let artist = track.artist.as_deref().or(track.album_artist.as_deref())?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(6))
+        .user_agent("MusicCloud/0.5 (self-hosted; https://github.com/moshms)")
         .build()
         .ok()?;
+    let duration = track.duration_ms.map(|ms| ms as f64 / 1000.0);
     let mut query = vec![
         ("artist_name", artist.to_owned()),
         ("track_name", track.title.clone()),
@@ -458,24 +597,40 @@ async fn fetch_lrclib(track: &catalog::TrackDetail) -> Option<String> {
     if let Some(album) = &track.album {
         query.push(("album_name", album.clone()));
     }
-    if let Some(duration) = track.duration_ms {
-        query.push(("duration", (duration / 1000).to_string()));
+
+    // Exact signature lookup first: LRCLIB matches it by duration (±2s).
+    if let Some(seconds) = duration {
+        let mut exact = query.clone();
+        exact.push(("duration", (seconds.round() as i64).to_string()));
+        let found = lrclib_request::<LrcLibResult>(&client, "get", &exact)
+            .await
+            .and_then(|result| pick_lrclib(vec![result], duration));
+        if let Some(found) = found.filter(|found| found.synced || found.instrumental) {
+            return Some(found);
+        }
     }
+
+    // Fuzzy search; album names often differ between releases, so drop it.
+    query.retain(|(key, _)| *key != "album_name");
+    let results = lrclib_request::<Vec<LrcLibResult>>(&client, "search", &query).await?;
+    pick_lrclib(results, duration)
+}
+
+async fn lrclib_request<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    endpoint: &str,
+    query: &[(&str, String)],
+) -> Option<T> {
     let response = client
-        .get("https://lrclib.net/api/search")
-        .query(&query)
-        .header("User-Agent", "MusicCloud/0.5 (self-hosted)")
+        .get(format!("https://lrclib.net/api/{endpoint}"))
+        .query(query)
         .send()
         .await
         .ok()?;
     if !response.status().is_success() {
         return None;
     }
-    let results = response.json::<Vec<LrcLibResult>>().await.ok()?;
-    results
-        .into_iter()
-        .find_map(|result| result.plain_lyrics)
-        .filter(|lyrics| !lyrics.trim().is_empty())
+    response.json::<T>().await.ok()
 }
 
 pub async fn album_zip(
@@ -1002,7 +1157,63 @@ pub(crate) fn download_filename(file_key: &str, title: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::download_filename;
+    use super::{download_filename, is_synced_lyrics, pick_lrclib, LrcLibResult};
+
+    #[test]
+    fn detects_synced_lyrics() {
+        assert!(is_synced_lyrics(
+            "[ar: Someone]\n[00:12.34] Hello\n[00:15.00] World"
+        ));
+        assert!(is_synced_lyrics("[1:02.5]line"));
+        assert!(!is_synced_lyrics("[Chorus]\nHello world"));
+        assert!(!is_synced_lyrics("Plain text only"));
+    }
+
+    #[test]
+    fn prefers_synced_lyrics_with_matching_duration() {
+        let results = vec![
+            LrcLibResult {
+                duration: Some(260.0),
+                synced_lyrics: Some("[00:01.00] wrong version".into()),
+                plain_lyrics: Some("wrong version".into()),
+                ..Default::default()
+            },
+            LrcLibResult {
+                duration: Some(201.0),
+                synced_lyrics: Some("[00:01.00] right".into()),
+                plain_lyrics: Some("right".into()),
+                ..Default::default()
+            },
+        ];
+        let found = pick_lrclib(results, Some(200.0)).unwrap();
+        assert!(found.synced);
+        assert_eq!(found.lyrics.as_deref(), Some("[00:01.00] right"));
+    }
+
+    #[test]
+    fn falls_back_to_plain_lyrics_when_durations_differ() {
+        let results = vec![LrcLibResult {
+            duration: Some(320.0),
+            synced_lyrics: Some("[00:01.00] live".into()),
+            plain_lyrics: Some("live".into()),
+            ..Default::default()
+        }];
+        let found = pick_lrclib(results, Some(200.0)).unwrap();
+        assert!(!found.synced);
+        assert_eq!(found.lyrics.as_deref(), Some("live"));
+    }
+
+    #[test]
+    fn reports_instrumental_tracks() {
+        let results = vec![LrcLibResult {
+            duration: Some(200.0),
+            instrumental: true,
+            ..Default::default()
+        }];
+        let found = pick_lrclib(results, Some(200.0)).unwrap();
+        assert!(found.instrumental);
+        assert!(found.lyrics.is_none());
+    }
 
     #[test]
     fn sanitizes_download_names() {
